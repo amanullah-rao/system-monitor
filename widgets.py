@@ -21,6 +21,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QDialog,
     QFrame,
     QGridLayout,
     QHeaderView,
@@ -54,7 +55,9 @@ import process_control
 import styles
 from restart import start_new_copy
 from collectors import DriveReading
-from i18n import tr
+from history_window import HistoryWindow
+from i18n import N_, tr
+from load_history import LoadRecorder
 from metrics import METRICS_BY_KEY
 from sampler import SamplerThread
 from styles import StyledButton, StyledFrame
@@ -72,6 +75,7 @@ import theme
 from theme import (
     GLYPH_COMPACT,
     GLYPH_EXPAND,
+    GLYPH_HISTORY,
     GLYPH_SETTINGS,
     glyph_icon,
     level_color,
@@ -354,7 +358,7 @@ class Card(StyledFrame):
         self.body.setSpacing(10)
         self.apply_style()
 
-        header = QHBoxLayout()
+        self.header = header = QHBoxLayout()
         header.setSpacing(8)
         self._dot = dot = QLabel()
         dot.setFixedSize(8, 8)
@@ -786,6 +790,15 @@ class GpuCard(Card):
             )
 
 
+# How the process list can be sorted: key, column heading, menu text, button text.
+PROCESS_SORTS = (
+    ("cpu", N_("CPU"), N_("Sort by CPU"), N_("Sorted by CPU")),
+    ("gpu", N_("GPU"), N_("Sort by GPU"), N_("Sorted by GPU")),
+    ("memory", N_("Memory"), N_("Sort by memory"), N_("Sorted by memory")),
+    ("io", N_("Read/write"), N_("Sort by read/write"), N_("Sorted by read/write")),
+)
+
+
 class ProcessCard(Card):
     ROW_HEIGHT = 30
     VISIBLE_ROWS = 10
@@ -797,10 +810,15 @@ class ProcessCard(Card):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(tr("Top apps & processes"), "GREEN", parent)
         self._sort = "cpu"
-        self._update_sort_chip()
-        self.table = QTableWidget(0, 3)
-        self.table.setHorizontalHeaderLabels((tr("Name"), tr("CPU"), tr("Memory")))
+        self.sort_button = StyledButton("")
+        self.sort_button.setObjectName("pill")
+        self.sort_button.setToolTip(tr("Choose what the list is sorted by"))
+        self.sort_button.clicked.connect(self._show_sort_menu)
+        self.header.addWidget(self.sort_button)
+        # The name, then the columns of PROCESS_SORTS.
+        self.table = QTableWidget(0, 1 + len(PROCESS_SORTS))
         self.table.setItemDelegateForColumn(1, UsageBarDelegate("ACCENT", self.table))
+        self.table.setItemDelegateForColumn(2, UsageBarDelegate("AMBER", self.table))
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
         self.table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -813,16 +831,13 @@ class ProcessCard(Card):
         header.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         header.setHighlightSections(False)
         header.setSectionsClickable(True)
-        header.setToolTip(tr("Click CPU or Memory to sort"))
+        header.setToolTip(tr("Click a column to sort by it"))
         header.sectionClicked.connect(self._header_clicked)
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
-        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
-        header.resizeSection(1, 200)
-        header.resizeSection(2, 110)
-        self.table.horizontalHeaderItem(2).setTextAlignment(
-            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-        )
+        for column, width in enumerate((160, 160, 100, 115), start=1):
+            header.setSectionResizeMode(column, QHeaderView.ResizeMode.Fixed)
+            header.resizeSection(column, width)
+        self._show_sort()
         self.table.setMinimumHeight(self.ROW_HEIGHT * self.VISIBLE_ROWS + 36)
         self.table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -836,25 +851,41 @@ class ProcessCard(Card):
         self.body.addWidget(self.table)
         self.body.addWidget(footnote)
 
-    def _update_sort_chip(self) -> None:
-        self.set_chip(
-            tr("Sorted by memory") if self._sort == "memory" else tr("Sorted by CPU"),
-            theme.ACCENT,
-        )
+    def _show_sort(self) -> None:
+        right = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        headings = [tr("Name")]
+        for key, heading, _menu_text, button_text in PROCESS_SORTS:
+            headings.append(tr(heading) + (" ▾" if key == self._sort else ""))
+            if key == self._sort:
+                self.sort_button.setText(tr(button_text) + "  ▾")
+        self.table.setHorizontalHeaderLabels(headings)
+        for column in (3, 4):
+            self.table.horizontalHeaderItem(column).setTextAlignment(right)
 
     def set_sort(self, sort: str) -> None:
-        self._sort = "memory" if sort == "memory" else "cpu"
-        self._update_sort_chip()
+        self._sort = sort if sort in {key for key, *_ in PROCESS_SORTS} else "cpu"
+        self._show_sort()
+
+    def _add_sort_actions(self, menu: QMenu) -> None:
+        for key, _heading, menu_text, _button_text in PROCESS_SORTS:
+            action = menu.addAction(tr(menu_text))
+            action.setCheckable(True)
+            action.setChecked(key == self._sort)
+            action.triggered.connect(lambda _=False, key=key: self.sort_requested.emit(key))
+
+    def _show_sort_menu(self) -> None:
+        menu = QMenu(self.sort_button)
+        self._add_sort_actions(menu)
+        menu.exec(self.sort_button.mapToGlobal(self.sort_button.rect().bottomLeft()))
+        menu.deleteLater()
 
     def apply_theme_colors(self) -> None:
         super().apply_theme_colors()
-        self._chip_state = None
-        self._update_sort_chip()
         self.table.viewport().update()
 
     def _header_clicked(self, section: int) -> None:
-        if section in (1, 2):
-            self.sort_requested.emit("cpu" if section == 1 else "memory")
+        if 1 <= section <= len(PROCESS_SORTS):
+            self.sort_requested.emit(PROCESS_SORTS[section - 1][0])
 
     def _show_menu(self, position) -> None:
         item = self.table.itemAt(position)
@@ -870,12 +901,7 @@ class ProcessCard(Card):
                 lambda: self._open_location(pid)
             )
             menu.addSeparator()
-        menu.addAction(tr("Sort by CPU")).triggered.connect(
-            lambda: self.sort_requested.emit("cpu")
-        )
-        menu.addAction(tr("Sort by memory")).triggered.connect(
-            lambda: self.sort_requested.emit("memory")
-        )
+        self._add_sort_actions(menu)
         menu.exec(self.table.viewport().mapToGlobal(position))
 
     def _end_task(self, pid: int, name: str) -> None:
@@ -920,7 +946,11 @@ class ProcessCard(Card):
             cpu = self._cell(row, 1)
             cpu.setText(f"{process.cpu_percent:.1f}%")
             cpu.setData(Qt.ItemDataRole.UserRole, process.cpu_percent)
-            memory = self._cell(row, 2)
+            gpu = self._cell(row, 2)
+            known = process.gpu_percent is not None
+            gpu.setText(f"{process.gpu_percent:.1f}%" if known else "—")
+            gpu.setData(Qt.ItemDataRole.UserRole, process.gpu_percent or 0.0)
+            memory = self._cell(row, 3)
             memory.setText(format_bytes(process.memory_mb * 1024**2))
             memory.setTextAlignment(right)
             memory.setToolTip(
@@ -928,6 +958,11 @@ class ProcessCard(Card):
                     percent=f"{process.memory_percent:.1f}"
                 )
             )
+            io = self._cell(row, 4)
+            rate = process.io_bytes_per_s
+            io.setText(f"{format_bytes(rate)}/s" if rate is not None else "—")
+            io.setTextAlignment(right)
+            io.setToolTip(tr("Files, network and devices together"))
 
     def _cell(self, row: int, column: int) -> QTableWidgetItem:
         item = self.table.item(row, column)
@@ -968,6 +1003,9 @@ class MonitorWindow(QMainWindow):
         self._settings = settings
         self._compact = False
         self._settings_dialog: SettingsDialog | None = None
+        # Set by main(), which owns the recorder.
+        self.load_recorder: LoadRecorder | None = None
+        self._history_window: HistoryWindow | None = None
         self._last_reading: SystemReading | None = None
         # Set by TrayMonitor when a tray icon can keep the app reachable.
         self.tray_available = False
@@ -1066,7 +1104,13 @@ class MonitorWindow(QMainWindow):
         settings_button.setObjectName("iconButton")
         settings_button.setToolTip(tr("Settings"))
         settings_button.clicked.connect(self.open_settings)
+        self.history_button = StyledButton(glyph_icon(GLYPH_HISTORY), "")
+        self.history_button.setObjectName("iconButton")
+        self.history_button.setToolTip(tr("Load history"))
+        self.history_button.setAccessibleName(tr("Load history"))
+        self.history_button.clicked.connect(self.open_history)
         layout.addWidget(self.mode_button)
+        layout.addWidget(self.history_button)
         layout.addWidget(settings_button)
         return layout
 
@@ -1127,11 +1171,14 @@ class MonitorWindow(QMainWindow):
             glyph_icon(GLYPH_EXPAND if self._compact else GLYPH_COMPACT)
         )
         self.settings_button.setIcon(glyph_icon(GLYPH_SETTINGS))
+        self.history_button.setIcon(glyph_icon(GLYPH_HISTORY))
         self._apply_style_spacing()
         styles.refresh_all()
         self._redraw()
         if self._settings_dialog is not None:
             self._settings_dialog.apply_theme_colors()
+        if self._history_window is not None:
+            self._history_window.apply_theme_colors()
         match_title_bar(self)
         self.update()
 
@@ -1185,7 +1232,16 @@ class MonitorWindow(QMainWindow):
                 self.sensor_app_shows_tray_icon,
                 self,
             )
-        dialog = self._settings_dialog
+        self._present(self._settings_dialog)
+
+    def open_history(self) -> None:
+        if self.load_recorder is None:
+            return
+        if self._history_window is None:
+            self._history_window = HistoryWindow(self.load_recorder, self)
+        self._present(self._history_window)
+
+    def _present(self, dialog: QDialog) -> None:
         # The dialog keeps the spot it was left in, which may be on another
         # screen: then a second "Settings" click seemed to do nothing. Bring it
         # to the screen the app window is on.
@@ -1295,15 +1351,19 @@ class MonitorWindow(QMainWindow):
         self.data_card.update_data(reading, self._settings.value(DATA_LIMIT_GB))
         self.drives_card.update_drives(reading.drives)
         self.gpu_card.update_gpus(reading.gpus, reading.gpu_status)
-        by_memory = self._settings.value(PROCESS_SORT) == "memory"
+        orders = {
+            "gpu": reading.processes_by_gpu,
+            "memory": reading.processes_by_memory,
+            "io": reading.processes_by_io,
+        }
         self.process_card.update_processes(
-            reading.processes_by_memory if by_memory else reading.processes
+            orders.get(self._settings.value(PROCESS_SORT), reading.processes)
         )
 
         gpu_loads = [
             gpu.utilization for gpu in reading.gpus if gpu.utilization is not None
         ]
-        gpu_load = sum(gpu_loads) / len(gpu_loads) if gpu_loads else None
+        gpu_load = max(gpu_loads) if gpu_loads else None
         self.compact_cpu.set_values(
             f"{reading.cpu_percent:.0f}%",
             format_temperature(reading.cpu_temperature_c, tr("Temp not available")),

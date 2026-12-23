@@ -9,8 +9,8 @@ and PySide6.
 
 - **Dashboard** with gauges, history sparklines, GPU details, every drive and
   the busiest processes; a **compact view** shows just the key numbers.
-  Right-click a process to end it or open its folder; click CPU or Memory to
-  sort.
+  The process list can be sorted by CPU, GPU, memory or read/write; right-click
+  a process to end it or open its folder.
 - **Taskbar strip** — readings as text directly on the taskbar, next to the
   clock: upload and download speed, CPU, RAM, CPU and GPU temperature, GPU
   usage, drive space, disk activity, battery, time since start-up, and data
@@ -33,6 +33,8 @@ and PySide6.
   window or tray icon (see below).
 - **Usage alerts** when CPU or memory stays high, a drive is almost full, the
   battery is low or the data limit is near. You choose the levels.
+- **Load history** — a daily record of when CPU, memory or graphics stayed at
+  90% or more (you choose the level), for how long, and which app was behind it.
 - **English and Korean (한국어)**, a welcome page for first-time setup, a
   **dark or light theme** (or match the app mode set in Windows), and seven
   interface **styles** to choose from: Classic, Soft, Fluent, Modern, Glass, 3D
@@ -85,7 +87,9 @@ fill in. Everything else works without a temperature sensor.
 System Monitor doesn't collect or send anything. The only network request it
 ever makes is **Check for updates**, which asks GitHub for the latest release
 when you click it. Settings stay in your Windows user profile, and data usage
-is kept in `%LOCALAPPDATA%\System Monitor\data_usage.json`.
+is kept in `%LOCALAPPDATA%\System Monitor\data_usage.json`. The load history,
+which includes app names, is in `load_history.jsonl` in the same folder for 90
+days; you can clear it in its window or turn it off in Settings.
 
 ## Tips
 
@@ -97,9 +101,8 @@ is kept in `%LOCALAPPDATA%\System Monitor\data_usage.json`.
 - Closing the window keeps the app running in the tray; use **Quit** in the
   tray menu to exit.
 - Only one copy runs at a time; opening it again brings the window forward.
-- GPU usage and memory are shown for NVIDIA cards (through NVML). Other
-  adapters are listed without live usage, with their temperature when the
-  sensor reader can read it.
+- GPU usage is shown for NVIDIA cards through NVML, with their memory, and for
+  Intel and AMD graphics through Windows' own counters.
 - If a reading is missing, hover it for the reason (for example a missing
   PawnIO driver), or use **Settings → About → Copy diagnostic info** and paste
   the result into a [problem report](https://github.com/amanullah-rao/system-monitor/issues).
@@ -148,6 +151,8 @@ Neither needs Python on the target PC (Windows 10/11, 64-bit).
 - `system_monitor.py` — metric sampling, process list, GPU and CPU temperature
 - `sampler.py` — background thread that samples on a fixed schedule
 - `data_usage.py` — data used per day
+- `load_history.py`, `history_window.py` — periods of heavy load, and their window
+- `gpu_counters.py` — GPU usage from Windows' counters
 - `metrics.py` — the readings the taskbar strip and tray icon can show
 - `taskbar_strip.py` — text overlay on the taskbar
 - `tray.py` — tray icon, tooltip and menu

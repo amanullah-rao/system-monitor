@@ -101,6 +101,7 @@ ASSETS = Path(__file__).resolve().parent / "assets"
 
 # Segoe Fluent Icons (Windows 11) and Segoe MDL2 Assets (Windows 10) share codes.
 GLYPH_SETTINGS = ""
+GLYPH_HISTORY = "\ue81c"
 GLYPH_COMPACT = ""
 GLYPH_EXPAND = ""
 

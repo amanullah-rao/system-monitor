@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.4.0 — 2026-12-23
+
+- **Load history**: a record of when CPU, memory or graphics stayed at 90% or
+  more, day by day: from when to when, how long, the peak, and which app was
+  behind it, with a 24-hour timeline. Open it with the clock button in the app
+  window or from the tray menu. The level can be changed, and recording turned
+  off, under Settings → Load history. It stays on your PC, for 90 days.
+- **GPU usage for Intel and AMD graphics**, through Windows' own counters.
+- **Apps by GPU and read/write**: the process list shows how much each app uses
+  the graphics and reads and writes, and a button on it chooses the order: CPU,
+  GPU, memory or read/write.
+- With more than one graphics card, the strip, tray icon and compact view show
+  the busiest one instead of the average.
+
 ## 1.3.3 — 2026-12-23
 
 - Security: the CPU temperature reader, which runs as administrator, now starts

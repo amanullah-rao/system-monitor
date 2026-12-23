@@ -47,6 +47,9 @@ ALERT_CPU_PERCENT = "alerts/cpu_percent"
 ALERT_RAM_PERCENT = "alerts/ram_percent"
 ALERT_DRIVE_FREE_PERCENT = "alerts/drive_free_percent"
 ALERT_BATTERY_PERCENT = "alerts/battery_percent"
+# Load history: whether to record, and from which percent (see load_history.py).
+HISTORY_ENABLED = "history/enabled"
+HISTORY_PERCENT = "history/percent"
 # Taskbar strip looks.
 STRIP_HOVER_PANEL = "taskbar_strip/hover_panel"
 STRIP_FONT_FAMILY = "taskbar_strip/font_family"
@@ -54,7 +57,7 @@ STRIP_FONT_FAMILY = "taskbar_strip/font_family"
 STRIP_BACKGROUND_OPACITY = "taskbar_strip/background_opacity"
 # Per-item text colors as "cpu=#ff8800,ram=#00ccff".
 STRIP_COLORS = "taskbar_strip/colors"
-# Dashboard process list order: "cpu" or "memory".
+# Dashboard process list order: "cpu", "gpu", "memory" or "io".
 PROCESS_SORT = "dashboard/process_sort"
 FIRST_RUN_DONE = "app/first_run_done"
 
@@ -87,6 +90,8 @@ DEFAULTS: dict[str, bool | int | float | str] = {
     ALERT_RAM_PERCENT: 90,
     ALERT_DRIVE_FREE_PERCENT: 10,
     ALERT_BATTERY_PERCENT: 15,
+    HISTORY_ENABLED: True,
+    HISTORY_PERCENT: 90,
     STRIP_HOVER_PANEL: True,
     STRIP_FONT_FAMILY: "Segoe UI",
     STRIP_BACKGROUND_OPACITY: 0,

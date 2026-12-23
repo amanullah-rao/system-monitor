@@ -83,8 +83,9 @@ def _cpu_temperature(reading: SystemReading) -> MetricValue:
 
 
 def _gpu(reading: SystemReading) -> MetricValue:
+    """The busiest graphics card; an average would hide it behind an idle one."""
     loads = [gpu.utilization for gpu in reading.gpus if gpu.utilization is not None]
-    return _percent(sum(loads) / len(loads) if loads else None)
+    return _percent(max(loads) if loads else None)
 
 
 def _gpu_temperature(reading: SystemReading) -> MetricValue:

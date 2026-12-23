@@ -23,6 +23,7 @@ from collectors import (
     read_network_counters,
 )
 from data_usage import DataUsageTracker
+from gpu_counters import GpuEngineCounters, GpuLoad
 from sensor_app import (
     POWERSHELL,
     SESSION_ENDING,
@@ -49,6 +50,10 @@ class ProcessReading:
     cpu_percent: float
     memory_mb: float
     memory_percent: float
+    # None where Windows doesn't tell.
+    gpu_percent: float | None = None
+    # Everything read and written: files, network and devices.
+    io_bytes_per_s: float | None = None
 
 
 @dataclass(frozen=True)
@@ -94,6 +99,10 @@ class SystemReading:
     battery_power_w: float | None = None  # positive charging, negative discharging
     # (ISO date, received bytes, sent bytes) for the last 30 days, oldest first.
     data_history: tuple[tuple[str, int, int], ...] = ()
+    # The app using the graphics most; only looked up while they're busy.
+    gpu_top_app: str = ""
+    processes_by_gpu: tuple[ProcessReading, ...] = ()
+    processes_by_io: tuple[ProcessReading, ...] = ()
 
 
 # Keeps PowerShell from flashing a console window when the app runs under
@@ -318,7 +327,11 @@ ConvertTo-Json -InputObject $rows -Compress
 
 
 class GpuCollector:
-    """Enumerate Windows display adapters and read NVIDIA telemetry through NVML."""
+    """Enumerate Windows display adapters and read NVIDIA telemetry through NVML,
+    and the usage of other makes through Windows' own counters."""
+
+    # Below this, which app uses the graphics most isn't worth looking up.
+    BUSY_PERCENT = 50
 
     def __init__(self) -> None:
         self._adapter_names, adapter_error = self._detect_windows_adapters()
@@ -351,6 +364,9 @@ class GpuCollector:
             except pynvml.NVMLError as error:
                 self._nvml_error = f"NVML could not read GPU devices: {error}"
 
+        self._engines = GpuEngineCounters()
+        self._top_app = (0, "")  # process ID and name
+        self.top_app = ""
         self.status = self._make_status(adapter_error)
 
     @staticmethod
@@ -407,6 +423,8 @@ class GpuCollector:
             return (
                 f"{adapter_status}; NVIDIA utilization and memory telemetry available"
             )
+        if self._engines.available:
+            return f"{adapter_status}; utilization from Windows' GPU counters"
         detail = self._nvml_error or "NVML is unavailable"
         return (
             f"{adapter_status}; GPU utilization and memory telemetry unavailable: "
@@ -442,6 +460,7 @@ class GpuCollector:
                         )
                     )
 
+        loads = self._engines.read()
         readings = []
         unmatched_telemetry = list(telemetry)
         for adapter_name in self._adapter_names:
@@ -459,18 +478,46 @@ class GpuCollector:
                 unmatched_telemetry.remove(match)
                 readings.append(match)
             else:
+                load = loads.get(adapter_name)
                 readings.append(
                     GpuReading(
                         name=adapter_name,
-                        utilization=None,
+                        utilization=load.percent if load is not None else None,
                         memory_used_mb=None,
                         memory_total_mb=None,
                         temperature_c=None,
-                        error="no NVML telemetry for this adapter",
+                        error=None if load is not None
+                        else "Windows reports no usage for this adapter",
                     )
                 )
         readings.extend(unmatched_telemetry)
+        self._find_top_app(readings, loads)
         return tuple(readings)
+
+    @property
+    def process_loads(self) -> dict[int, float] | None:
+        """GPU use by process ID; None where Windows has no counters for it."""
+        return self._engines.by_process if self._engines.available else None
+
+    def _find_top_app(self, readings: list[GpuReading], loads: dict[str, GpuLoad]) -> None:
+        busiest = max(
+            (gpu for gpu in readings if gpu.utilization is not None),
+            key=lambda gpu: gpu.utilization,
+            default=None,
+        )
+        self.top_app = ""
+        if busiest is None or busiest.utilization < self.BUSY_PERCENT:
+            return
+        load = loads.get(busiest.name)
+        if load is None:
+            return
+        if load.top_pid != self._top_app[0]:
+            try:
+                name = psutil.Process(load.top_pid).name()
+            except (psutil.Error, OSError):
+                name = ""
+            self._top_app = (load.top_pid, name)
+        self.top_app = self._top_app[1]
 
     def _read_temperature(self, handle) -> float | None:
         if self._nvml is None:
@@ -482,6 +529,7 @@ class GpuCollector:
             return None
 
     def close(self) -> None:
+        self._engines.close()
         if self._nvml is not None and self._nvml_initialized:
             try:
                 self._nvml.nvmlShutdown()
@@ -525,15 +573,44 @@ class _SystemProcessInformation(ctypes.Structure):
         ("PageFaultCount", ctypes.c_ulong),
         ("PeakWorkingSetSize", ctypes.c_size_t),
         ("WorkingSetSize", ctypes.c_size_t),
+        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+        ("PagefileUsage", ctypes.c_size_t),
+        ("PeakPagefileUsage", ctypes.c_size_t),
+        ("PrivatePageCount", ctypes.c_size_t),
+        ("ReadOperationCount", ctypes.c_longlong),
+        ("WriteOperationCount", ctypes.c_longlong),
+        ("OtherOperationCount", ctypes.c_longlong),
+        ("ReadTransferCount", ctypes.c_longlong),
+        ("WriteTransferCount", ctypes.c_longlong),
     ]
 
 
-def rank_processes(
-    readings: list[ProcessReading], limit: int = 10
-) -> tuple[tuple[ProcessReading, ...], tuple[ProcessReading, ...]]:
+@dataclass(frozen=True)
+class ProcessLists:
+    """The top processes in each order the list can be sorted by."""
+
+    cpu: tuple[ProcessReading, ...] = ()
+    memory: tuple[ProcessReading, ...] = ()
+    gpu: tuple[ProcessReading, ...] = ()
+    io: tuple[ProcessReading, ...] = ()
+
+
+def rank_processes(readings: list[ProcessReading], limit: int = 10) -> ProcessLists:
+    # Most processes use no GPU at all, so equal ones follow in CPU order.
     by_cpu = sorted(readings, key=lambda process: process.cpu_percent, reverse=True)
-    by_memory = sorted(readings, key=lambda process: process.memory_mb, reverse=True)
-    return tuple(by_cpu[:limit]), tuple(by_memory[:limit])
+
+    def top(value) -> tuple[ProcessReading, ...]:
+        return tuple(sorted(by_cpu, key=value, reverse=True)[:limit])
+
+    return ProcessLists(
+        cpu=tuple(by_cpu[:limit]),
+        memory=top(lambda process: process.memory_mb),
+        gpu=top(lambda process: process.gpu_percent or 0.0),
+        io=top(lambda process: process.io_bytes_per_s or 0.0),
+    )
 
 
 class WindowsProcessSnapshot:
@@ -551,8 +628,9 @@ class WindowsProcessSnapshot:
         self._query = ctypes.windll.ntdll.NtQuerySystemInformation
         self._query.restype = ctypes.c_long
         self._buffer = ctypes.create_string_buffer(512 * 1024)
-        # pid -> (create time, total CPU time in 100 ns units, monotonic time)
-        self._previous: dict[int, tuple[int, int, float]] = {}
+        # pid -> (create time, total CPU time in 100 ns units, monotonic time,
+        # total bytes read and written)
+        self._previous: dict[int, tuple[int, int, float, int]] = {}
 
     def _snapshot(self) -> None:
         returned = ctypes.c_ulong()
@@ -573,12 +651,16 @@ class WindowsProcessSnapshot:
             raise OSError(f"NtQuerySystemInformation failed: 0x{status & 0xFFFFFFFF:08X}")
 
     def top_processes(
-        self, logical_cpus: int, total_memory: int, limit: int = 10
-    ) -> tuple[tuple[ProcessReading, ...], tuple[ProcessReading, ...]]:
-        """The busiest processes by CPU, and the biggest by memory."""
+        self,
+        logical_cpus: int,
+        total_memory: int,
+        gpu_loads: dict[int, float] | None = None,
+        limit: int = 10,
+    ) -> ProcessLists:
+        """The top processes; `gpu_loads` is GPU use by process ID, if known."""
         self._snapshot()
         now = time.monotonic()
-        current: dict[int, tuple[int, int, float]] = {}
+        current: dict[int, tuple[int, int, float, int]] = {}
         readings = []
         offset = 0
         while True:
@@ -586,9 +668,10 @@ class WindowsProcessSnapshot:
             pid = entry.UniqueProcessId or 0
             if pid:
                 cpu_time = entry.UserTime + entry.KernelTime
-                current[pid] = (entry.CreateTime, cpu_time, now)
+                io_bytes = entry.ReadTransferCount + entry.WriteTransferCount
+                current[pid] = (entry.CreateTime, cpu_time, now, io_bytes)
                 previous = self._previous.get(pid)
-                cpu_percent = 0.0
+                cpu_percent = io_rate = 0.0
                 # A new create time means Windows reused the PID for another process.
                 if previous is not None and previous[0] == entry.CreateTime:
                     elapsed = now - previous[2]
@@ -597,6 +680,7 @@ class WindowsProcessSnapshot:
                         cpu_percent = max(
                             0.0, cpu_seconds / elapsed / logical_cpus * 100
                         )
+                        io_rate = max(0.0, (io_bytes - previous[3]) / elapsed)
                 name = (
                     ctypes.wstring_at(entry.ImageName.Buffer, entry.ImageName.Length // 2)
                     if entry.ImageName.Buffer
@@ -610,6 +694,8 @@ class WindowsProcessSnapshot:
                         cpu_percent=min(cpu_percent, 100.0),
                         memory_mb=rss / (1024**2),
                         memory_percent=rss / total_memory * 100,
+                        gpu_percent=None if gpu_loads is None else gpu_loads.get(pid, 0.0),
+                        io_bytes_per_s=io_rate,
                     )
                 )
             if not entry.NextEntryOffset:
@@ -627,9 +713,7 @@ class SystemMonitor:
     def __init__(self) -> None:
         # Whether a process list is on screen, set by the sampler.
         self.processes_visible = True
-        self._process_lists: tuple[
-            tuple[ProcessReading, ...], tuple[ProcessReading, ...]
-        ] = ((), ())
+        self._process_lists = ProcessLists()
         self._processes_read = -float("inf")
         psutil.cpu_percent(interval=None)
         self._gpu_collector = GpuCollector()
@@ -698,13 +782,15 @@ class SystemMonitor:
             disk_total_gb = None
             disk_free_gb = None
 
+        # Before the processes, which show how much each uses the graphics.
+        gpus = self._read_gpus()
         # The margin keeps timer jitter from skipping a whole extra sample.
         if self.processes_visible or now - self._processes_read >= (
             self.PROCESS_IDLE_SECONDS - 0.1
         ):
             self._process_lists = self._read_processes()
             self._processes_read = now
-        processes, processes_by_memory = self._process_lists
+        processes = self._process_lists
         cpu_temperature_c, cpu_temperature_status = (
             self._cpu_temperature_collector.read()
         )
@@ -734,19 +820,22 @@ class SystemMonitor:
             battery_percent=float(battery.percent) if battery is not None else None,
             battery_plugged=battery.power_plugged if battery is not None else None,
             uptime_seconds=max(0.0, time.time() - self._boot_time),
-            gpus=self._read_gpus(),
+            gpus=gpus,
             gpu_status=self._gpu_collector.status,
             cpu_temperature_c=cpu_temperature_c,
             cpu_temperature_status=cpu_temperature_status,
-            processes=processes,
+            processes=processes.cpu,
             timestamp=time.time(),
             cpu_per_core=tuple(psutil.cpu_percent(interval=None, percpu=True)),
             adapters=self._adapter_rates.read(counters),
             drives=self._drives.read(),
-            processes_by_memory=processes_by_memory,
+            processes_by_memory=processes.memory,
+            processes_by_gpu=processes.gpu,
+            processes_by_io=processes.io,
             battery_seconds_left=battery_seconds_left(battery),
             battery_power_w=self._battery_power.read(battery is not None),
             data_history=self._read_data_history(),
+            gpu_top_app=self._gpu_collector.top_app,
         )
 
     def _read_data_history(self) -> tuple[tuple[str, int, int], ...]:
@@ -799,22 +888,19 @@ class SystemMonitor:
         except (OSError, RuntimeError):
             return None
 
-    def _read_processes(
-        self,
-    ) -> tuple[tuple[ProcessReading, ...], tuple[ProcessReading, ...]]:
+    def _read_processes(self) -> ProcessLists:
+        gpu_loads = self._gpu_collector.process_loads
         if self._process_snapshot is not None:
             try:
                 return self._process_snapshot.top_processes(
-                    self._logical_cpus, psutil.virtual_memory().total
+                    self._logical_cpus, psutil.virtual_memory().total, gpu_loads
                 )
             except OSError:
                 # Fall back to psutil for the rest of the session.
                 self._process_snapshot = None
-        return self._read_processes_with_psutil()
+        return self._read_processes_with_psutil(gpu_loads)
 
-    def _read_processes_with_psutil(
-        self,
-    ) -> tuple[tuple[ProcessReading, ...], tuple[ProcessReading, ...]]:
+    def _read_processes_with_psutil(self, gpu_loads: dict[int, float] | None) -> ProcessLists:
         readings = []
         active_pids = set()
         total_memory = psutil.virtual_memory().total
@@ -842,6 +928,7 @@ class SystemMonitor:
                         cpu_percent=cpu_percent,
                         memory_mb=memory.rss / (1024**2),
                         memory_percent=memory.rss / total_memory * 100,
+                        gpu_percent=None if gpu_loads is None else gpu_loads.get(pid, 0.0),
                     )
                 )
             except (psutil.AccessDenied, psutil.NoSuchProcess, psutil.ZombieProcess):

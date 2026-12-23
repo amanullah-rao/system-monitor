@@ -244,6 +244,7 @@ class TrayMonitor(QObject):
             self._menu, tr("Usage alerts"), ALERTS_ENABLED
         )
         self._menu.addSeparator()
+        self._menu.addAction(tr("Load history…")).triggered.connect(window.open_history)
         self._menu.addAction(tr("Settings…")).triggered.connect(window.open_settings)
         self._menu.addAction(tr("Quit System Monitor")).triggered.connect(
             window.quit_application

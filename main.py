@@ -13,12 +13,15 @@ import app_info
 import formatting
 import i18n
 import styles
+from load_history import LoadRecorder
 from restart import RESTART_FLAG
 from sampler import SamplerThread
 from sensor_app import SensorAppLauncher
 from settings import (
     AUTOSTART_FLAG,
     FIRST_RUN_DONE,
+    HISTORY_ENABLED,
+    HISTORY_PERCENT,
     LANGUAGE,
     MANAGE_SENSOR_APP,
     NETWORK_ADAPTER,
@@ -146,6 +149,10 @@ def main() -> int:
         settings.value(REFRESH_SECONDS), settings.value(NETWORK_ADAPTER)
     )
 
+    recorder = LoadRecorder()
+    recorder.configure(settings.value(HISTORY_ENABLED), settings.value(HISTORY_PERCENT))
+    sampler.reading_ready.connect(recorder.add_reading)
+
     def on_setting_changed(key: str) -> None:
         if key == REFRESH_SECONDS:
             sampler.set_interval(settings.value(key))
@@ -155,6 +162,10 @@ def main() -> int:
             apply_display_settings(settings)
         elif key in (THEME, STYLE):
             switch_theme()
+        elif key in (HISTORY_ENABLED, HISTORY_PERCENT):
+            recorder.configure(
+                settings.value(HISTORY_ENABLED), settings.value(HISTORY_PERCENT)
+            )
         elif key == MANAGE_SENSOR_APP:
             if settings.value(key):
                 sensor_app.start()
@@ -180,6 +191,7 @@ def main() -> int:
     )
 
     window = MonitorWindow(sampler, settings)
+    window.load_recorder = recorder
 
     def switch_theme() -> None:
         apply_theme(app, settings.value(THEME), settings.value(STYLE))
@@ -200,12 +212,14 @@ def main() -> int:
         # Windows is signing out or shutting down. Close-to-tray must not
         # block it, and no program may be started from now on (schtasks
         # showed an error dialog at shutdown).
+        recorder.checkpoint()
         sensor_watchdog.stop()
         sensor_app.session_ending()
         window.allow_quit()
 
     app.commitDataRequest.connect(on_session_ending)
     app.aboutToQuit.connect(sampler.stop)
+    app.aboutToQuit.connect(recorder.finish)
     app.aboutToQuit.connect(lambda: sensor_app.stop(quitting=True))
 
     started_by_windows = AUTOSTART_FLAG in sys.argv[1:]

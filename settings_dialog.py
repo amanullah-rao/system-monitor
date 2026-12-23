@@ -54,6 +54,8 @@ from metrics import (
 )
 from settings import (
     ALERT_BATTERY_PERCENT,
+    HISTORY_ENABLED,
+    HISTORY_PERCENT,
     ALERT_CPU_PERCENT,
     ALERT_DRIVE_FREE_PERCENT,
     ALERT_RAM_PERCENT,
@@ -817,7 +819,10 @@ class SettingsDialog(QDialog):
         self._refresh = NoWheelComboBox()
         for seconds, label in REFRESH_CHOICES:
             self._refresh.addItem(tr(label), seconds)
+        self._history = ToggleSwitch()
+        self._history_percent = percent_box(50, 100)
         self._bound_switches = (
+            (self._history, HISTORY_ENABLED),
             (self._minimized, START_MINIMIZED),
             (self._sensor_app, MANAGE_SENSOR_APP),
             (self._strip, STRIP_VISIBLE),
@@ -871,6 +876,7 @@ class SettingsDialog(QDialog):
             (self._alert_ram, ALERT_RAM_PERCENT),
             (self._alert_drive, ALERT_DRIVE_FREE_PERCENT),
             (self._alert_battery, ALERT_BATTERY_PERCENT),
+            (self._history_percent, HISTORY_PERCENT),
         )
         # (box, setting) pairs for choice boxes that store their current data.
         self._bound_choices = (
@@ -1071,6 +1077,26 @@ class SettingsDialog(QDialog):
             ),
         )
         self._add_group(layout, tr("ALERT LEVELS"), self._alert_rows)
+        self._history_level_row = SettingRow(
+            tr("Record from"),
+            tr("Load counts once it stays at this level for about 10 seconds."),
+            self._history_percent,
+        )
+        self._add_group(
+            layout,
+            tr("LOAD HISTORY"),
+            (
+                SettingRow(
+                    tr("Record heavy load"),
+                    tr(
+                        "Remember when the processor, memory or graphics were busy and "
+                        "which app caused it. Kept on this PC only."
+                    ),
+                    self._history,
+                ),
+                self._history_level_row,
+            ),
+        )
         self._add_group(
             layout,
             tr("NETWORK"),
@@ -1079,7 +1105,7 @@ class SettingsDialog(QDialog):
                     tr("Network adapter"),
                     tr(
                         "Measure speed and data use for one connection, such as Wi-Fi "
-                        "or Ethernet. “All adapters” can count VPN traffic twice. Data "
+                        "or Ethernet. “All adapters” adds up real network hardware. Data "
                         "use is counted while System Monitor runs."
                     ),
                     self._adapter,
@@ -1195,6 +1221,7 @@ class SettingsDialog(QDialog):
         alerts_on = self._settings.value(ALERTS_ENABLED)
         for row in self._alert_rows:
             row.setEnabled(alerts_on)
+        self._history_level_row.setEnabled(self._settings.value(HISTORY_ENABLED))
         self._strip_layout.sync()
         fill_combo(
             self._font_family, strip_font_choices(), self._settings.value(STRIP_FONT_FAMILY)
