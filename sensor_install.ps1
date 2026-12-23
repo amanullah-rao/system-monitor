@@ -24,16 +24,21 @@ $data = Join-Path $env:ProgramData 'SystemMonitor'
 if (Test-Path -LiteralPath $data) { Remove-Item -LiteralPath $data -Recurse -Force }
 New-Item -ItemType Directory -Path $data | Out-Null
 # Owner: Administrators. SYSTEM and Administrators: full control. Users: read only.
-& icacls $data /setowner '*S-1-5-32-544' | Out-Null
-& icacls $data /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
+# Full path: this runs as administrator, and PATH can hold folders others may write to.
+$icacls = "$env:SystemRoot\System32\icacls.exe"
+& $icacls $data /setowner '*S-1-5-32-544' | Out-Null
+& $icacls $data /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "icacls failed with exit code $LASTEXITCODE" }
 
 # On demand only: System Monitor runs and ends this task itself. "Highest"
 # lets the signed-in user start it elevated without a UAC prompt each time.
 $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-# conhost --headless runs PowerShell without flashing a console window.
+# conhost --headless runs PowerShell without flashing a console window. The full
+# path matters: a bare "powershell.exe" is looked up in PATH, where a folder that
+# other users can write to would let them run their own program as administrator.
+$powershell = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
 $action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\conhost.exe" `
-    -Argument "--headless powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$helper`"" `
+    -Argument "--headless `"$powershell`" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$helper`"" `
     -WorkingDirectory $HelperDir
 $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `

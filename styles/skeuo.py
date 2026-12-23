@@ -86,7 +86,9 @@ class Skeuo(Style):
     def stylesheet(self) -> str:
         fields = (f"background: {theme.TRACK}; border: 1px solid {theme.CONTROL_BORDER}; "
                   f"border-top-color: {theme.BORDER};")
-        return theme.custom_stylesheet(fields, radius=7)
+        # Picked buttons are filled with a deep accent color; white reads best on it.
+        picked = "QPushButton#pill:checked { color: #ffffff; font-weight: 600; }"
+        return theme.custom_stylesheet(fields, radius=7, extra=picked)
 
     def card_room(self, kind: str) -> int:
         return ROOM.get(kind, 9)

@@ -17,6 +17,8 @@ $started = Get-Date
 Add-Type -Namespace SystemMonitor -Name NativePipe -MemberDefinition @'
 [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
 public static extern bool WaitNamedPipe(string name, uint timeout);
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+public static extern bool MoveFileEx(string from, string to, uint flags);
 '@
 
 function Get-OwnerAlive {
@@ -29,6 +31,22 @@ function Get-OwnerAlive {
     }
     # Give System Monitor a moment to open its pipe after starting us.
     return ((Get-Date) - $started).TotalSeconds -lt 15
+}
+
+function Save-Reading([string]$json) {
+    # Write then rename so readers never see a half-written file. The rename
+    # fails while another program has the file open, so try a few times and
+    # otherwise skip this second: the helper must not stop over it.
+    try {
+        [IO.File]::WriteAllText("$output.tmp", $json)
+    } catch {
+        return
+    }
+    $replaceExisting = 1
+    for ($try = 0; $try -lt 10; $try++) {
+        if ([SystemMonitor.NativePipe]::MoveFileEx("$output.tmp", $output, $replaceExisting)) { return }
+        Start-Sleep -Milliseconds 30
+    }
 }
 
 Add-Type -Path (Join-Path $base 'lib\LibreHardwareMonitorLib.dll')
@@ -57,9 +75,7 @@ try {
             updated      = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() / 1000
             temperatures = $temperatures
         } | ConvertTo-Json -Compress -Depth 4
-        # Write then rename so readers never see a half-written file.
-        [IO.File]::WriteAllText("$output.tmp", $json)
-        Move-Item -LiteralPath "$output.tmp" -Destination $output -Force
+        Save-Reading $json
         Start-Sleep -Milliseconds 1000
     }
 } finally {

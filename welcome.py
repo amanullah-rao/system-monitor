@@ -5,7 +5,7 @@
 
 from collections.abc import Callable
 
-from PySide6.QtCore import QRectF, Qt
+from PySide6.QtCore import QRectF, Qt, QTimer
 from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QScrollArea,
     QVBoxLayout,
     QWidget,
 )
@@ -40,7 +41,7 @@ from settings import (
     is_autostart_enabled,
     set_autostart,
 )
-from settings_dialog import SettingRow, StripPreview, ToggleSwitch
+from settings_dialog import SettingRow, StripPreview, ToggleSwitch, usable_height
 from theme import THEME_CHOICES, make_app_icon, match_title_bar
 
 
@@ -105,10 +106,33 @@ class WelcomeDialog(QDialog):
         # The language can only be switched here before the app's windows exist.
         self._first_run = first_run
         self._content: QWidget | None = None
-        self.resize(560, 680)
         self._outer = QVBoxLayout(self)
         self._outer.setContentsMargins(0, 0, 0, 0)
         self._build()
+        self._fit()
+        settings.changed.connect(self._setting_changed)
+
+    def _setting_changed(self, key: str) -> None:
+        if key in (STYLE, THEME):
+            # Styles need different amounts of room; measure once it's applied.
+            QTimer.singleShot(0, self, self._fit)
+
+    def _fit(self) -> None:
+        """Show the whole page if the screen has room for it; otherwise it scrolls."""
+        self._page.ensurePolished()
+        needed = self._page.minimumSizeHint()
+        scroll_bar = self._scroll.verticalScrollBar().sizeHint().width()
+        width = max(560, needed.width() + scroll_bar)
+        self.setMinimumWidth(width)
+        page_height = max(needed.height(), self._page.layout().totalHeightForWidth(width))
+        height = page_height + self._footer.sizeHint().height()
+        self.resize(width, min(height, usable_height(self)))
+        if self.isVisible():
+            # Growing downwards can push the buttons off the screen.
+            area = self.screen().availableGeometry()
+            frame = self.frameGeometry()
+            if frame.bottom() > area.bottom():
+                self.move(frame.left(), max(area.top(), area.bottom() - frame.height() + 1))
 
     def _build(self) -> None:
         """(Re)create the page, so a language change shows straight away."""
@@ -118,8 +142,12 @@ class WelcomeDialog(QDialog):
         self.setWindowTitle(tr("Welcome to System Monitor"))
         settings = self._settings
         content = QWidget()
-        layout = QVBoxLayout(content)
-        layout.setContentsMargins(28, 24, 28, 22)
+        outer = QVBoxLayout(content)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(28, 24, 28, 12)
         layout.setSpacing(12)
 
         header = QHBoxLayout()
@@ -232,15 +260,26 @@ class WelcomeDialog(QDialog):
         layout.addWidget(self._error)
         layout.addStretch(1)
 
-        buttons = QHBoxLayout()
+        # Small screens can't show the whole page, so it scrolls; the button
+        # stays in view below it.
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setWidget(page)
+        outer.addWidget(scroll, 1)
+
+        footer = QWidget()
+        buttons = QHBoxLayout(footer)
+        buttons.setContentsMargins(28, 8, 28, 18)
         buttons.addStretch(1)
         start = StyledButton(tr("Get started"))
         start.setObjectName("primaryButton")
         start.setDefault(True)
         start.clicked.connect(self.accept)
         buttons.addWidget(start)
-        layout.addLayout(buttons)
+        outer.addWidget(footer)
 
+        self._page, self._scroll, self._footer = page, scroll, footer
         self._content = content
         self._outer.addWidget(content)
         match_title_bar(self)
@@ -279,6 +318,7 @@ class WelcomeDialog(QDialog):
         i18n.set_language(code)
         self._settings.set_value(LANGUAGE, code)
         self._build()
+        self._fit()
 
     def _autostart_toggled(self, enabled: bool) -> None:
         try:

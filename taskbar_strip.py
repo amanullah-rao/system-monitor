@@ -100,6 +100,13 @@ if sys.platform == "win32":
     _user32.IsZoomed.argtypes = [ctypes.c_void_p]
     _user32.IsIconic.argtypes = [ctypes.c_void_p]
     _user32.IsWindowVisible.argtypes = [ctypes.c_void_p]
+    _dwmapi = ctypes.windll.dwmapi
+    _dwmapi.DwmGetWindowAttribute.argtypes = [
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+    ]
     _shell32.SHQueryUserNotificationState.argtypes = [ctypes.POINTER(ctypes.c_int)]
     _shell32.SHQueryUserNotificationState.restype = ctypes.c_long
     _user32.GetWindowThreadProcessId.argtypes = [
@@ -201,8 +208,59 @@ def _notification_state() -> int:
     return state.value
 
 
-def full_screen_app_on(monitor: wintypes.RECT, taskbar_hides: bool = False) -> bool:
-    """Whether the active window has this screen to itself, as games, videos
+def _same_rect(first: wintypes.RECT, second: wintypes.RECT) -> bool:
+    return (first.left, first.top, first.right, first.bottom) == (
+        second.left, second.top, second.right, second.bottom
+    )
+
+
+def _is_cloaked(hwnd: int) -> bool:
+    """Whether Windows hides the window, such as on another virtual desktop."""
+    dwmwa_cloaked = 14
+    cloaked = wintypes.DWORD()
+    result = _dwmapi.DwmGetWindowAttribute(
+        hwnd, dwmwa_cloaked, ctypes.byref(cloaked), ctypes.sizeof(cloaked)
+    )
+    return result == 0 and cloaked.value != 0
+
+
+def _covers_monitor(hwnd: int, monitor: wintypes.RECT, taskbar_hides: bool) -> bool:
+    window = wintypes.RECT()
+    if not _user32.GetWindowRect(hwnd, ctypes.byref(window)):
+        return False
+    return (
+        window.left <= monitor.left
+        and window.top <= monitor.top
+        and window.right >= monitor.right
+        and window.bottom >= monitor.bottom
+        and not (taskbar_hides and _user32.IsZoomed(hwnd))
+    )
+
+
+def still_full_screen(hwnd: int, monitor: wintypes.RECT, taskbar_hides: bool = False) -> bool:
+    """Whether a window that had this screen to itself still does, now that
+    the user has moved on to a window on another screen."""
+    if (
+        not _user32.IsWindowVisible(hwnd)  # also when it has closed
+        or _user32.IsIconic(hwnd)
+        or _is_cloaked(hwnd)
+        or not _covers_monitor(hwnd, monitor, taskbar_hides)
+    ):
+        return False
+    active = _user32.GetForegroundWindow()
+    if not active or active == hwnd:
+        return True
+    class_name = ctypes.create_unicode_buffer(64)
+    _user32.GetClassNameW(active, class_name, 64)
+    if class_name.value in ("Progman", "WorkerW"):
+        # The desktop spans every screen; it was clicked where it can be seen.
+        return True
+    nearest = _monitor_info(_user32.MonitorFromWindow(active, 2))
+    return nearest is not None and not _same_rect(nearest.rcMonitor, monitor)
+
+
+def full_screen_app_on(monitor: wintypes.RECT, taskbar_hides: bool = False) -> int | None:
+    """The active window, if it has this screen to itself, as games, videos
     and remote desktops such as Parsec do.
 
     Windows moves its taskbar behind such windows; the strip should go too.
@@ -214,37 +272,26 @@ def full_screen_app_on(monitor: wintypes.RECT, taskbar_hides: bool = False) -> b
     """
     hwnd = _user32.GetForegroundWindow()
     if not hwnd or not _user32.IsWindowVisible(hwnd) or _user32.IsIconic(hwnd):
-        return False
+        return None
     process = wintypes.DWORD()
     _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(process))
     if process.value == os.getpid():
-        return False
+        return None
     class_name = ctypes.create_unicode_buffer(64)
     _user32.GetClassNameW(hwnd, class_name, 64)
     if class_name.value in SHELL_WINDOW_CLASSES:
-        return False
-    window = wintypes.RECT()
-    if not _user32.GetWindowRect(hwnd, ctypes.byref(window)):
-        return False
-    covers = (
-        window.left <= monitor.left
-        and window.top <= monitor.top
-        and window.right >= monitor.right
-        and window.bottom >= monitor.bottom
-    )
-    if covers:
-        return not (taskbar_hides and _user32.IsZoomed(hwnd))
+        return None
+    if _covers_monitor(hwnd, monitor, taskbar_hides):
+        return hwnd
+    if _covers_monitor(hwnd, monitor, False):
+        return None  # maximized, with an auto-hiding taskbar
     # Windows itself knows about games that change the display mode or draw
     # in ways the window size doesn't show; trust it for the active screen.
     if _notification_state() in FULL_SCREEN_NOTIFICATION_STATES:
         nearest = _monitor_info(_user32.MonitorFromWindow(hwnd, 2))
-        return nearest is not None and (
-            nearest.rcMonitor.left == monitor.left
-            and nearest.rcMonitor.top == monitor.top
-            and nearest.rcMonitor.right == monitor.right
-            and nearest.rcMonitor.bottom == monitor.bottom
-        )
-    return False
+        if nearest is not None and _same_rect(nearest.rcMonitor, monitor):
+            return hwnd
+    return None
 
 
 def taskbar_auto_hides() -> bool:
@@ -420,6 +467,8 @@ class TaskbarStrip(QWidget):
         self._enabled = False
         self._screen_name = ""
         self._hide_in_full_screen = True
+        # The full-screen window the strip last stepped aside for.
+        self._full_screen_window: int | None = None
         self._taskbar: int | None = None
         self._bar = QRect()
         self._drag_offset: float | None = None
@@ -598,12 +647,15 @@ class TaskbarStrip(QWidget):
         taskbar = taskbars.get(device)
         monitor = monitors[device].rcMonitor if device in monitors else None
         auto_hides = bool(taskbar) and taskbar_auto_hides()
-        if (
-            self._hide_in_full_screen
-            and monitor is not None
-            and full_screen_app_on(monitor, auto_hides)
-        ):
-            return screen, taskbar, None
+        if self._hide_in_full_screen and monitor is not None:
+            window = full_screen_app_on(monitor, auto_hides)
+            if window is None and self._full_screen_window is not None:
+                # Clicking on another screen leaves a full-screen video playing.
+                if still_full_screen(self._full_screen_window, monitor, auto_hides):
+                    window = self._full_screen_window
+            self._full_screen_window = window
+            if window is not None:
+                return screen, taskbar, None
         if auto_hides and monitor is not None:
             return screen, taskbar, auto_hidden_taskbar_rect(screen, monitor, taskbar)
         return screen, taskbar, self._docked_rect(screen)
@@ -636,6 +688,9 @@ class TaskbarStrip(QWidget):
             self.update()
         if self._panel.isVisible():
             self._panel.set_reading(reading)
+
+    def details_open(self) -> bool:
+        return self._panel.isVisible()
 
     # -- details panel ----------------------------------------------------
 
@@ -857,6 +912,10 @@ class StripGroup(QObject):
         self._reading = reading
         for strip in self._strips.values():
             strip.update_reading(reading)
+
+    def details_open(self) -> bool:
+        """Whether the panel with the busiest apps is showing."""
+        return any(strip.details_open() for strip in self._strips.values())
 
     def set_layout(self, keys: list[str], rows: int) -> None:
         self._send("set_layout", keys, rows)

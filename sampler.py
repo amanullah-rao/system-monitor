@@ -9,6 +9,9 @@ from PySide6.QtCore import QThread, Signal
 from system_monitor import SystemMonitor
 
 
+SETUP_RETRY_SECONDS = 10
+
+
 class SamplerThread(QThread):
     """Collect system readings off the GUI thread so the window stays responsive."""
 
@@ -21,16 +24,20 @@ class SamplerThread(QThread):
         super().__init__(parent)
         self._interval = interval_seconds
         self._network_adapter = network_adapter
+        self._processes_visible = True
         self._stop_event = threading.Event()
 
     def run(self) -> None:
         # SystemMonitor runs PowerShell during setup, so build it here rather
         # than delaying the window from appearing.
-        try:
-            monitor = SystemMonitor()
-        except Exception as error:
-            self.sample_failed.emit(f"Monitor setup failed: {error}")
-            return
+        while True:
+            try:
+                monitor = SystemMonitor()
+                break
+            except Exception as error:
+                self.sample_failed.emit(f"Monitor setup failed: {error}")
+            if self._stop_event.wait(SETUP_RETRY_SECONDS):
+                return
 
         try:
             # Wait one interval before the first sample so CPU percentages
@@ -39,6 +46,7 @@ class SamplerThread(QThread):
             next_due = time.monotonic() + self._interval
             while not self._stop_event.wait(max(0.0, next_due - time.monotonic())):
                 monitor.network_adapter = self._network_adapter
+                monitor.processes_visible = self._processes_visible
                 try:
                     reading = monitor.sample()
                 except Exception as error:
@@ -59,6 +67,10 @@ class SamplerThread(QThread):
     def set_network_adapter(self, name: str) -> None:
         """Measure one adapter by name, or all of them with an empty name."""
         self._network_adapter = name
+
+    def set_processes_visible(self, visible: bool) -> None:
+        """Read the process list on every sample, or less often when unseen."""
+        self._processes_visible = visible
 
     def stop(self) -> None:
         self._stop_event.set()

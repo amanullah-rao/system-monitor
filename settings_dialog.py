@@ -226,8 +226,19 @@ class NoWheelComboBox(QComboBox):
         event.ignore()
 
 
+def usable_height(window: QWidget) -> int:
+    """The tallest a window can be on its screen, with room for its title bar."""
+    title_bar = 40
+    return window.screen().availableGeometry().height() - title_bar
+
+
 class NoWheelSpinBox(QSpinBox):
-    """The same for number boxes."""
+    """The same for number boxes, which also wait until typing is finished: a
+    data limit of 100 GB would otherwise be saved as 1 and 10 on the way."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setKeyboardTracking(False)
 
     def wheelEvent(self, event) -> None:
         event.ignore()
@@ -792,7 +803,7 @@ class SettingsDialog(QDialog):
         self._tray_available = tray_available
         self._sensor_app_available = sensor_app_available
         self.setWindowTitle(tr("Settings"))
-        self.resize(620, 800)
+        self.resize(620, min(800, usable_height(self)))
 
         self._autostart = ToggleSwitch()
         self._minimized = ToggleSwitch()

@@ -18,10 +18,13 @@ from collectors import (
     BatteryCollector,
     DriveCollector,
     DriveReading,
+    NetworkTotals,
     battery_seconds_left,
+    read_network_counters,
 )
 from data_usage import DataUsageTracker
 from sensor_app import (
+    POWERSHELL,
     SESSION_ENDING,
     helper_gpu_temperatures,
     read_helper_output,
@@ -136,8 +139,8 @@ class CpuTemperatureCollector:
     """Read CPU temperature from optional Windows hardware-monitor sensors."""
 
     POLL_INTERVAL_SECONDS = 5
-    # Querying sensors starts PowerShell, so check less often when none exist,
-    # except at first while LibreHardwareMonitor may still be starting.
+    # Looking beyond the helper starts PowerShell, so do that less often when
+    # there is no reading, except at first while a source may still be starting.
     NO_SENSOR_POLL_INTERVAL_SECONDS = 30
     STARTUP_GRACE_SECONDS = 60
 
@@ -148,21 +151,16 @@ class CpuTemperatureCollector:
             "Looking for a CPU temperature sensor",
         )
         self._last_poll = -float("inf")
+        self._last_search = -float("inf")
         self._in_progress = False
         self._started = time.monotonic()
 
     def read(self) -> tuple[float | None, str]:
         with self._lock:
-            starting = time.monotonic() - self._started < self.STARTUP_GRACE_SECONDS
-            interval = (
-                self.POLL_INTERVAL_SECONDS
-                if self._reading[0] is not None or starting
-                else self.NO_SENSOR_POLL_INTERVAL_SECONDS
-            )
             if (
                 not self._in_progress
                 and not SESSION_ENDING.is_set()
-                and time.monotonic() - self._last_poll >= interval
+                and time.monotonic() - self._last_poll >= self.POLL_INTERVAL_SECONDS
             ):
                 self._in_progress = True
                 threading.Thread(target=self._poll, daemon=True).start()
@@ -190,15 +188,23 @@ class CpuTemperatureCollector:
                 self._last_poll = time.monotonic()
                 self._in_progress = False
 
-    @classmethod
-    def _query_sensors(cls) -> tuple[float | None, str]:
-        helper_reading = cls._query_sensor_helper()
+    def _query_sensors(self) -> tuple[float | None, str]:
+        helper_reading = self._query_sensor_helper()
         if helper_reading is not None:
             return helper_reading
-        web_reading = cls._query_lhm_web_server()
+        now = time.monotonic()
+        starting = now - self._started < self.STARTUP_GRACE_SECONDS
+        if (
+            self._reading[0] is None
+            and not starting
+            and now - self._last_search < self.NO_SENSOR_POLL_INTERVAL_SECONDS
+        ):
+            return self._reading
+        self._last_search = now
+        web_reading = self._query_lhm_web_server()
         if web_reading is not None:
             return web_reading
-        temperature, status = cls._query_wmi_sensors()
+        temperature, status = self._query_wmi_sensors()
         if temperature is None:
             # Say what's missing when it's known, such as the PawnIO driver.
             status = sensor_problem() or status
@@ -290,10 +296,11 @@ $rows = @($rows | Where-Object { $_.temperature_c -ge 0 -and $_.temperature_c -l
 ConvertTo-Json -InputObject $rows -Compress
 """
         completed = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
+            [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", command],
             capture_output=True,
             check=True,
             text=True,
+            errors="replace",
             timeout=5,
             creationflags=NO_WINDOW,
         )
@@ -355,15 +362,20 @@ class GpuCollector:
         )
         try:
             result = subprocess.run(
-                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
+                [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", command],
                 capture_output=True,
                 check=True,
                 text=True,
+                errors="replace",
                 timeout=5,
                 creationflags=NO_WINDOW,
             )
         except FileNotFoundError:
             return (), "PowerShell was not found; Windows GPU enumeration failed"
+        except OSError as error:
+            # Such as antivirus or a policy blocking it. The names are optional,
+            # so this must not stop the other readings.
+            return (), f"Windows GPU enumeration was blocked: {error.strerror}"
         except subprocess.TimeoutExpired:
             return (), "Windows GPU enumeration timed out"
         except subprocess.CalledProcessError as error:
@@ -372,7 +384,7 @@ class GpuCollector:
 
         try:
             names = json.loads(result.stdout)
-        except json.JSONDecodeError as error:
+        except (ValueError, TypeError) as error:
             return (), f"Windows GPU enumeration returned invalid data: {error}"
         if isinstance(names, str):
             names = [names]
@@ -608,15 +620,25 @@ class WindowsProcessSnapshot:
 
 
 class SystemMonitor:
+    # How often the process list is read while nobody is looking at it. It's
+    # the costliest reading, and then only the alerts and tooltip use it.
+    PROCESS_IDLE_SECONDS = 2
+
     def __init__(self) -> None:
+        # Whether a process list is on screen, set by the sampler.
+        self.processes_visible = True
+        self._process_lists: tuple[
+            tuple[ProcessReading, ...], tuple[ProcessReading, ...]
+        ] = ((), ())
+        self._processes_read = -float("inf")
         psutil.cpu_percent(interval=None)
         self._gpu_collector = GpuCollector()
         self._cpu_temperature_collector = CpuTemperatureCollector()
         self._processes: dict[int, psutil.Process] = {}
         # Adapter to measure, set by the sampler; empty for all adapters.
         self.network_adapter = ""
-        self._previous_adapter = ""
-        self._previous_network = self._read_network()
+        self._network = NetworkTotals()
+        self._network.update(read_network_counters())
         self._data_usage = DataUsageTracker()
         self._gpu_temperatures: dict[str, float] = {}
         self._gpu_temperatures_read = -float("inf")
@@ -641,16 +663,10 @@ class SystemMonitor:
     def sample(self) -> SystemReading:
         now = time.monotonic()
         elapsed = max(now - self._previous_time, 0.001)
-        network = self._read_network()
-        previous = self._previous_network
-        if network is None or previous is None or self.network_adapter != self._previous_adapter:
-            # Just switched adapter, or it's missing: no fair comparison yet.
-            sent_bytes = received_bytes = 0
-        else:
-            sent_bytes = max(0, network.bytes_sent - previous.bytes_sent)
-            received_bytes = max(0, network.bytes_recv - previous.bytes_recv)
-        self._previous_network = network
-        self._previous_adapter = self.network_adapter
+        counters = read_network_counters()
+        sent_bytes, received_bytes, total_sent, total_received = self._network.update(
+            counters, self.network_adapter
+        )
         self._previous_time = now
         self._data_usage.add(received_bytes, sent_bytes)
         today_received, today_sent = self._data_usage.today()
@@ -682,7 +698,13 @@ class SystemMonitor:
             disk_total_gb = None
             disk_free_gb = None
 
-        processes, processes_by_memory = self._read_processes()
+        # The margin keeps timer jitter from skipping a whole extra sample.
+        if self.processes_visible or now - self._processes_read >= (
+            self.PROCESS_IDLE_SECONDS - 0.1
+        ):
+            self._process_lists = self._read_processes()
+            self._processes_read = now
+        processes, processes_by_memory = self._process_lists
         cpu_temperature_c, cpu_temperature_status = (
             self._cpu_temperature_collector.read()
         )
@@ -700,8 +722,8 @@ class SystemMonitor:
             disk_name=self._system_drive,
             network_sent_mbps=sent_bytes * 8 / elapsed / 1_000_000,
             network_received_mbps=received_bytes * 8 / elapsed / 1_000_000,
-            network_sent_total_bytes=network.bytes_sent if network else 0,
-            network_received_total_bytes=network.bytes_recv if network else 0,
+            network_sent_total_bytes=total_sent,
+            network_received_total_bytes=total_received,
             network_adapter=self.network_adapter,
             data_today_received=today_received,
             data_today_sent=today_sent,
@@ -719,7 +741,7 @@ class SystemMonitor:
             processes=processes,
             timestamp=time.time(),
             cpu_per_core=tuple(psutil.cpu_percent(interval=None, percpu=True)),
-            adapters=self._adapter_rates.read(),
+            adapters=self._adapter_rates.read(counters),
             drives=self._drives.read(),
             processes_by_memory=processes_by_memory,
             battery_seconds_left=battery_seconds_left(battery),
@@ -768,15 +790,6 @@ class SystemMonitor:
                     gpu = replace(gpu, temperature_c=match)
             filled.append(gpu)
         return tuple(filled)
-
-    def _read_network(self):
-        # None when the chosen adapter is missing (unplugged or disabled).
-        try:
-            if not self.network_adapter:
-                return psutil.net_io_counters()
-            return psutil.net_io_counters(pernic=True).get(self.network_adapter)
-        except (OSError, RuntimeError):
-            return None
 
     @staticmethod
     def _read_disk_io():

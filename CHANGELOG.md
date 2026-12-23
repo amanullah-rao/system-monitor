@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.3.3 — 2026-12-23
+
+- Security: the CPU temperature reader, which runs as administrator, now starts
+  PowerShell by its full path. Before, a folder in PATH that other users can
+  write to could have supplied a different program. Install this version to
+  update the reader.
+- Fixed: the CPU temperature disappeared for up to half a minute, again and
+  again, because the reader stopped whenever its file was in use.
+- Fixed: the saved data usage could be lost if its file was locked or damaged
+  when the app started. The app now waits for it and keeps a backup.
+- Fixed: Mobile Hotspot, VPN and virtual-switch traffic was counted twice with
+  "All adapters". Only real network hardware is added up now.
+- Fixed: no readings at all when PowerShell was blocked by antivirus or a policy.
+- Fixed: the taskbar strip came back over a full-screen video when you clicked
+  on another screen.
+- Fixed: the chosen option couldn't be read in the Fluent and 3D styles.
+- The welcome page scrolls on small screens, with "Get started" always in view.
+- Alerts: no more repeats while a drive hovers around the level, no false CPU
+  alert after sleep, and no data limit alert while you're still typing the limit.
+- Lighter: network counters are read once per sample, and the process list less
+  often while nothing shows it.
+
 ## 1.3.2 — 2026-11-26
 
 - Settings always opens on the screen the app window is on, and comes to the front.

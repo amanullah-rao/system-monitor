@@ -28,6 +28,10 @@ HELPER_OUTPUT = Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "System
 # The helper rewrites its file every second; older than this means it stopped.
 FRESH_SECONDS = 5
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+# Full paths, so a program with the same name in a PATH folder isn't run instead.
+_SYSTEM32 = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
+SCHTASKS = os.path.join(_SYSTEM32, "schtasks.exe")
+POWERSHELL = os.path.join(_SYSTEM32, "WindowsPowerShell", "v1.0", "powershell.exe")
 # Set once Windows starts signing out or shutting down; nothing in the app
 # should start a program after that.
 SESSION_ENDING = threading.Event()
@@ -38,7 +42,7 @@ def _schtasks(*args: str) -> bool:
         return False
     try:
         result = subprocess.run(
-            ["schtasks", *args],
+            [SCHTASKS, *args],
             capture_output=True,
             text=True,
             timeout=10,
@@ -161,14 +165,18 @@ class SensorAppLauncher:
     def restart_if_stopped(self) -> None:
         """Bring the helper back if it stopped while this app is running."""
         if (
-            self.task == HELPER_TASK
-            and self._started_by_us
-            and not self._session_ending
-            and read_helper_output() is None
+            self.task != HELPER_TASK
+            or self._session_ending
+            or read_helper_output() is not None
         ):
-            threading.Thread(
-                target=lambda: _schtasks("/run", "/tn", HELPER_TASK), daemon=True
-            ).start()
+            return
+        if not self._started_by_us:
+            # The first launch failed, for example during a busy sign-in.
+            self.start()
+            return
+        threading.Thread(
+            target=lambda: _schtasks("/run", "/tn", HELPER_TASK), daemon=True
+        ).start()
 
     def stop(self, quitting: bool = False) -> None:
         """Close it only if this app started it.

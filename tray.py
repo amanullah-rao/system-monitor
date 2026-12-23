@@ -191,6 +191,7 @@ class TrayMonitor(QObject):
     ) -> None:
         super().__init__(window)
         self._window = window
+        self._sampler = sampler
         self._settings = settings
         self._told_about_tray = False
         self._last_toggle = 0.0
@@ -421,6 +422,10 @@ class TrayMonitor(QObject):
 
     def _show_reading(self, reading: SystemReading) -> None:
         self._last_reading = reading
+        window = self._window
+        self._sampler.set_processes_visible(
+            (window.isVisible() and not window.isMinimized()) or self._strip.details_open()
+        )
         choice = self._icon_choice()
         if choice != "logo":
             metric = METRICS_BY_KEY[choice]

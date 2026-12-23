@@ -91,13 +91,14 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopico
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "SystemMonitor"; ValueData: """{app}\{#AppExe}"" --autostart"; Tasks: autostart
 
 [Run]
+; Full paths: these run as administrator, and PATH can hold folders others may write to.
 Filename: "{cmd}"; Parameters: "/c winget install --id namazso.PawnIO --exact --source winget --silent --accept-package-agreements --accept-source-agreements"; StatusMsg: "Installing the PawnIO driver..."; Flags: runhidden waituntilterminated; Tasks: sensors\pawnio
-Filename: "powershell.exe"; Parameters: "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File ""{app}\sensor\sensor_install.ps1"" -HelperDir ""{app}\sensor"" -RemoveLegacyCopy"; StatusMsg: "Setting up CPU temperature..."; Flags: runhidden waituntilterminated; Tasks: sensors
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File ""{app}\sensor\sensor_install.ps1"" -HelperDir ""{app}\sensor"" -RemoveLegacyCopy"; StatusMsg: "Setting up CPU temperature..."; Flags: runhidden waituntilterminated; Tasks: sensors
 Filename: "{app}\{#AppExe}"; Description: "Open System Monitor"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [UninstallRun]
-Filename: "taskkill.exe"; Parameters: "/f /im ""{#AppExe}"""; Flags: runhidden waituntilterminated; RunOnceId: "StopApp"
-Filename: "powershell.exe"; Parameters: "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File ""{app}\sensor\sensor_uninstall.ps1"" -AppDir ""{app}"""; Flags: runhidden waituntilterminated; RunOnceId: "RemoveSensors"
+Filename: "{sys}\taskkill.exe"; Parameters: "/f /im ""{#AppExe}"""; Flags: runhidden waituntilterminated; RunOnceId: "StopApp"
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File ""{app}\sensor\sensor_uninstall.ps1"" -AppDir ""{app}"""; Flags: runhidden waituntilterminated; RunOnceId: "RemoveSensors"
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\sensor"

@@ -13,7 +13,7 @@ from dataclasses import dataclass
 
 import psutil
 
-from sensor_app import SESSION_ENDING
+from sensor_app import POWERSHELL, SESSION_ENDING
 
 NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 
@@ -94,6 +94,127 @@ class DriveCollector:
         return self._drives
 
 
+class _InterfaceRow(ctypes.Structure):
+    # Windows' MIB_IF_ROW2.
+    _fields_ = [
+        ("InterfaceLuid", ctypes.c_uint64),
+        ("InterfaceIndex", ctypes.c_uint32),
+        ("InterfaceGuid", ctypes.c_byte * 16),
+        ("Alias", ctypes.c_wchar * 257),
+        ("Description", ctypes.c_wchar * 257),
+        ("PhysicalAddressLength", ctypes.c_uint32),
+        ("PhysicalAddress", ctypes.c_ubyte * 32),
+        ("PermanentPhysicalAddress", ctypes.c_ubyte * 32),
+        ("Mtu", ctypes.c_uint32),
+        ("Type", ctypes.c_uint32),
+        ("TunnelType", ctypes.c_uint32),
+        ("MediaType", ctypes.c_uint32),
+        ("PhysicalMediumType", ctypes.c_uint32),
+        ("AccessType", ctypes.c_uint32),
+        ("DirectionType", ctypes.c_uint32),
+        ("Flags", ctypes.c_ubyte),  # bit 0: HardwareInterface
+        ("OperStatus", ctypes.c_uint32),
+        ("AdminStatus", ctypes.c_uint32),
+        ("MediaConnectState", ctypes.c_uint32),
+        ("NetworkGuid", ctypes.c_byte * 16),
+        ("ConnectionType", ctypes.c_uint32),
+        ("TransmitLinkSpeed", ctypes.c_uint64),
+        ("ReceiveLinkSpeed", ctypes.c_uint64),
+        ("Counters", ctypes.c_uint64 * 18),
+    ]
+
+
+class _InterfaceTable(ctypes.Structure):
+    # Windows' MIB_IF_TABLE2; the rows follow on from the first one.
+    _fields_ = [("NumEntries", ctypes.c_uint32), ("Table", _InterfaceRow * 1)]
+
+
+def connected_hardware_adapters() -> frozenset[str]:
+    """Names of the connected adapters that are real hardware (Wi-Fi, Ethernet, …).
+
+    A VPN, Mobile Hotspot or virtual switch passes its traffic on through one
+    of these, so adding its own adapter would count the same data twice.
+    Empty when Windows can't say.
+    """
+    if os.name != "nt":
+        return frozenset()
+    if_oper_status_up = 1
+    api = ctypes.windll.iphlpapi
+    table = ctypes.POINTER(_InterfaceTable)()
+    if api.GetIfTable2(ctypes.byref(table)) != 0:
+        return frozenset()
+    try:
+        count = table.contents.NumEntries
+        start = ctypes.addressof(table.contents) + _InterfaceTable.Table.offset
+        rows = (_InterfaceRow * count).from_address(start)
+        return frozenset(
+            row.Alias for row in rows if row.Flags & 1 and row.OperStatus == if_oper_status_up
+        )
+    finally:
+        api.FreeMibTable.argtypes = [ctypes.c_void_p]
+        api.FreeMibTable(table)
+
+
+def is_loopback(name: str) -> bool:
+    return name.lower().startswith("loopback") or name.lower() == "lo"
+
+
+class NetworkTotals:
+    """Bytes moved between samples, by one adapter or by the whole PC."""
+
+    HARDWARE_CHECK_SECONDS = 10
+
+    def __init__(self) -> None:
+        self._previous: dict[str, tuple[int, int]] = {}
+        self._hardware: frozenset[str] = frozenset()
+        self._hardware_checked = -float("inf")
+
+    def counted(self, counters: dict, adapter: str = "") -> list[str]:
+        """The adapters whose traffic is added up."""
+        if adapter:
+            return [adapter] if adapter in counters else []
+        if time.monotonic() - self._hardware_checked >= self.HARDWARE_CHECK_SECONDS:
+            self._hardware = connected_hardware_adapters()
+            self._hardware_checked = time.monotonic()
+        names = [name for name in counters if name in self._hardware]
+        # Nothing recognised (an unusual setup): better to count everything.
+        return names or [name for name in counters if not is_loopback(name)]
+
+    def update(self, counters: dict | None, adapter: str = "") -> tuple[int, int, int, int]:
+        """(sent, received) since the last call, and since Windows started.
+
+        Differences are taken per adapter, so one that has just appeared
+        doesn't add everything it carried before.
+        """
+        if counters is None:
+            self._previous = {}
+            return 0, 0, 0, 0
+        sent = received = total_sent = total_received = 0
+        for name in self.counted(counters, adapter):
+            now = counters[name]
+            total_sent += now.bytes_sent
+            total_received += now.bytes_recv
+            before = self._previous.get(name)
+            if before is not None:
+                sent += max(0, now.bytes_sent - before[0])
+                received += max(0, now.bytes_recv - before[1])
+        self._previous = {
+            name: (counter.bytes_sent, counter.bytes_recv)
+            for name, counter in counters.items()
+        }
+        return sent, received, total_sent, total_received
+
+
+def read_network_counters() -> dict | None:
+    """Bytes per adapter since it was connected, or None if they can't be read."""
+    try:
+        # Windows' counters are 64-bit, so psutil's wrap-around correction isn't
+        # needed; it would add an adapter's old total when its counters restart.
+        return psutil.net_io_counters(pernic=True, nowrap=False)
+    except (OSError, RuntimeError):
+        return None
+
+
 class AdapterRates:
     """Download and upload speed of each connected network adapter."""
 
@@ -117,19 +238,17 @@ class AdapterRates:
             self._up_checked = time.monotonic()
         return self._up
 
-    def read(self) -> tuple[AdapterReading, ...]:
+    def read(self, counters: dict | None) -> tuple[AdapterReading, ...]:
+        if counters is None:
+            return ()
         now = time.monotonic()
         elapsed = max(now - self._previous_time, 0.001)
-        try:
-            counters = psutil.net_io_counters(pernic=True)
-        except (OSError, RuntimeError):
-            return ()
         up = self._connected()
         found = []
         current = {}
         for name, counter in counters.items():
             current[name] = (counter.bytes_sent, counter.bytes_recv)
-            if name.lower().startswith("loopback") or name.lower() == "lo":
+            if is_loopback(name):
                 continue
             previous = self._previous.get(name)
             if previous is None or not up.get(name, False):
@@ -216,7 +335,7 @@ class BatteryCollector:
         power = None
         try:
             result = subprocess.run(
-                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", self.COMMAND],
+                [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", self.COMMAND],
                 capture_output=True,
                 text=True,
                 timeout=8,

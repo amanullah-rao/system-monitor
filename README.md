@@ -170,6 +170,7 @@ Neither needs Python on the target PC (Windows 10/11, 64-bit).
 - `sensor_helper.ps1` — the CPU temperature reader (runs elevated)
 - `sensor_install.ps1`, `sensor_uninstall.ps1`, `sensor_setup.ps1` — register
   and remove the reader
+- `tests/` — automatic checks: `python -m unittest discover tests`
 - `build_exe.ps1`, `SystemMonitor.spec`, `installer/` — the .exe and installer
 - `assets/` — the logo and app icon
 

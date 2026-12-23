@@ -58,7 +58,9 @@ class Fluent(Style):
 
     def stylesheet(self) -> str:
         fields = f"background: {theme.SURFACE_RAISED}; border: 1px solid {theme.CONTROL_BORDER};"
-        return theme.custom_stylesheet(fields, radius=5)
+        # Picked buttons are filled with the accent color, so their text can't be too.
+        picked = f"QPushButton#pill:checked {{ color: {theme.ON_ACCENT}; }}"
+        return theme.custom_stylesheet(fields, radius=5, extra=picked)
 
     def card_room(self, kind: str) -> int:
         return ROOM.get(kind, 6)

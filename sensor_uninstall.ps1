@@ -7,7 +7,7 @@
 
 param([string]$AppDir)
 
-& schtasks /end /tn SystemMonitorSensors 2>$null | Out-Null
+& "$env:SystemRoot\System32\schtasks.exe" /end /tn SystemMonitorSensors 2>$null | Out-Null
 Unregister-ScheduledTask -TaskName 'SystemMonitorSensors' -Confirm:$false -ErrorAction SilentlyContinue
 
 $data = Join-Path $env:ProgramData 'SystemMonitor'
